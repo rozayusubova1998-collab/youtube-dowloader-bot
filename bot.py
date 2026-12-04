@@ -1,106 +1,156 @@
 import os
+import re
+import glob
 import asyncio
-import uuid
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
+import yt_dlp
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import CommandStart
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-import yt_dlp
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 
-# Render uchun kichik veb-server (bot o'chib qolmasligi uchun)
+
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bot is running 24/7!")
+        self.wfile.write(b"Bot is running!")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     server = HTTPServer(("0.0.0.0", port), SimpleHandler)
     server.serve_forever()
 
+
 threading.Thread(target=run_web, daemon=True).start()
 
-
-TOKEN = "9144617051:AAFTTk0XVW-jD1E6iaRe8BqCJgTov5zOQ5o"
-
+TOKEN = os.getenv("BOT_TOKEN")
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
+
+DOWNLOAD_DIR = "downloads"
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+
 user_links = {}
+
+
+def download_media(url: str, mode: str, prefix: str) -> str:
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{prefix}.%(ext)s")
+
+    if mode == "mp3":
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": outtmpl,
+            "noplaylist": True,
+            "quiet": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    else:
+        ydl_opts = {
+            "format": "best[ext=mp4][filesize<48M]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": outtmpl,
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "quiet": True,
+        }
+
+    if os.path.exists("cookies.txt"):
+        ydl_opts["cookiefile"] = "cookies.txt"
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+
+    files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{prefix}.*"))
+    if not files:
+        raise FileNotFoundError("Yuklangan fayl topilmadi.")
+    return files[0]
+
 
 @dp.message(CommandStart())
 async def start_cmd(message: types.Message):
-    await message.answer("Salom! Menga YouTube video havolasini (link) yuboring. Men sizga video yoki musiqa (MP3) formatini tanlash imkonini beraman.")
+    await message.answer("Salom! Menga YouTube havolasini yuboring.")
 
-@dp.message(F.text.contains("youtube.com") | F.text.contains("youtu.be"))
-async def ask_format(message: types.Message):
-    url = message.text.strip()
-    req_id = str(uuid.uuid4())[:8]
-    user_links[req_id] = url
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"vid_{req_id}"),
-            InlineKeyboardButton(text="🎵 Musiqa (MP3)", callback_data=f"aud_{req_id}")
-        ]
-    ])
-    await message.answer("Qaysi formatda yuklab olmoqchisiz?", reply_markup=keyboard)
+@dp.message()
+async def handle_msg(message: types.Message):
+    text = str(message.text or message.caption or "")
+    match = re.search(r"https?://\S+", text)
 
-@dp.callback_query(F.data.startswith("vid_") | F.data.startswith("aud_"))
+    if match and ("youtube.com" in match.group(0) or "youtu.be" in match.group(0)):
+        url = match.group(0)
+        user_links[message.from_user.id] = url
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🎬 Video (MP4)", callback_data="dl_video"),
+                    InlineKeyboardButton(text="🎵 Musiqa (MP3)", callback_data="dl_mp3"),
+                ]
+            ]
+        )
+        await message.answer("Qaysi formatda yuklab beray?", reply_markup=kb)
+    else:
+        await message.answer("Iltimos, to‘g‘ri YouTube havolasini yuboring.")
+
+
+@dp.callback_query(F.data.in_({"dl_video", "dl_mp3"}))
 async def process_download(callback: types.CallbackQuery):
-    action, req_id = callback.data.split("_")
-    url = user_links.get(req_id)
+    user_id = callback.from_user.id
+    url = user_links.get(user_id)
 
     if not url:
-        await callback.answer("Havola eskirgan, iltimos qaytadan yuboring.", show_alert=True)
+        await callback.answer("Havola topilmadi, iltimos qaytadan yuboring.", show_alert=True)
         return
 
-    await callback.message.edit_text("⏳ Yuklanmoqda, biroz kuting...")
-    file_id = str(uuid.uuid4())[:8]
-    filename = ""
+    mode = "mp3" if callback.data == "dl_mp3" else "video"
+    await callback.answer()
+    status_msg = await callback.message.edit_text("⏳ Yuklanmoqda, biroz kuting...")
+
+    prefix = f"{user_id}_{callback.message.message_id}"
 
     try:
-        if action == "vid":
-            filename = f"{file_id}.mp4"
-            ydl_opts = {
-                'format': 'best[ext=mp4][filesize<50M]/best[ext=mp4]',
-                'outtmpl': filename,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+        file_path = await asyncio.to_thread(download_media, url, mode, prefix)
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
 
-            video_file = types.FSInputFile(filename)
-            await callback.message.answer_video(video_file, caption="Marhamat, videongiz! 🎬")
+        if size_mb > 49.5:
+            await status_msg.edit_text(
+                f"❌ Fayl hajmi {size_mb:.1f} MB — Telegram bot 50 MB dan katta fayl yubora olmaydi. "
+                "MP3 formatini tanlab ko‘ring."
+            )
+            return
 
-        elif action == "aud":
-            filename = f"{file_id}.mp3"
-            ydl_opts = {
-                'format': 'bestaudio/best',
-                'outtmpl': f"{file_id}.%(ext)s",
-                'postprocessors': [{
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '192',
-                }],
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+        media = FSInputFile(file_path)
+        if mode == "mp3":
+            await callback.message.answer_audio(media)
+        else:
+            await callback.message.answer_video(media)
 
-            audio_file = types.FSInputFile(filename)
-            await callback.message.answer_audio(audio_file, caption="Marhamat, musiqangiz! 🎵")
-
-        if filename and os.path.exists(filename):
-            os.remove(filename)
-        await callback.message.delete()
+        await status_msg.delete()
 
     except Exception as e:
-        await callback.message.edit_text(f"❌ Xatolik yuz berdi:\n{e}")
-        if filename and os.path.exists(filename):
-            os.remove(filename)
+        await status_msg.edit_text(f"❌ Yuklashda xatolik yuz berdi:\n`{e}`", parse_mode="Markdown")
+    finally:
+        for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{prefix}.*")):
+            if os.path.exists(f):
+                os.remove(f)
+
 
 async def main():
+    await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
