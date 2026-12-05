@@ -66,6 +66,12 @@ def download_media(url: str, mode: str, prefix: str) -> str:
             "quiet": True,
         }
 
+    ydl_opts["extractor_args"] = {
+        "youtube": {
+            "player_client": ["mweb", "tv_downgraded", "web_safari"]
+        }
+    }
+
     if os.path.exists("cookies.txt"):
         ydl_opts["cookiefile"] = "cookies.txt"
 
